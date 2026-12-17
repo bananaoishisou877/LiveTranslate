@@ -11,11 +11,58 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Arrange project
+        run: |
+          D=app/src/main/java/com/example/livetranslate
+          mkdir -p $D
+          mv AndroidManifest.xml app/src/main/
+          mv *.kt $D/
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "LiveTranslate"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          echo "android.useAndroidX=true" > gradle.properties
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.livetranslate"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.livetranslate"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.activity:activity-ktx:1.9.0")
+              implementation("com.google.mlkit:text-recognition-japanese:16.0.1")
+              implementation("com.google.mlkit:translate:17.0.3")
+              implementation("com.google.mlkit:language-id:17.0.6")
+          }
+          EOF
       - run: yes | sdkmanager --licenses > /dev/null || true
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - run: cd "$(dirname "$(find . -name settings.gradle.kts | head -1)")" && gradle assembleDebug
+      - run: gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: LiveTranslate-debug-apk
