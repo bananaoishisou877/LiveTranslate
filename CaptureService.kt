@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -57,25 +58,24 @@ class CaptureService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private lateinit var btnLp: WindowManager.LayoutParams
-    private lateinit var subLp: WindowManager.LayoutParams
     private var projection: MediaProjection? = null
     private var reader: ImageReader? = null
     private var display: VirtualDisplay? = null
     private var button: TextView? = null
-    private var subBtn: TextView? = null
     private var layer: FrameLayout? = null
-    private var chipShown = false
     private var lastText = ""
     private var sw = 0
     private var sh = 0
+    private var bs = 150
 
-    // 自動翻訳の状態
+    // リアルタイム翻訳の状態
     private var auto = false
+    private var gen = 0
+    private var firstRun = true
     private var state = SETTLE
     private var prevThumb: IntArray? = null
     private var skip = 0
     private var settleSince = 0L
-    private var manualBusy = false
     private var frameBmp: Bitmap? = null
     private var autoChoice: String? = null
     private var autoRuns = 0
@@ -94,25 +94,17 @@ class CaptureService : Service() {
     private val cache: MutableMap<String, String> = lru(600)
     private val langCache: MutableMap<String, String> = lru(600)
 
-    private val hideChipRunnable = Runnable { hideChip() }
     private val loopRunnable = object : Runnable {
         override fun run() {
             if (!auto) return
-            if (state != BUSY && !manualBusy) tick()
+            if (state != BUSY) tick()
             handler.postDelayed(this, 200)
         }
     }
 
-    private val chip by lazy {
-        TextView(this).apply {
-            text = "コピー"
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(36, 20, 36, 20)
-            background = GradientDrawable().apply { cornerRadius = 60f; setColor(0xE62E7D32.toInt()) }
-            setOnClickListener { copy(lastText); hideChip() }
-        }
+    // 設定画面でボタンの見た目を変えたら、動作中でも反映する
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, k ->
+        if (k != null && k.startsWith("b") && k != "bx" && k != "by") handler.post { applyStyle() }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -154,12 +146,8 @@ class CaptureService : Service() {
             }, handler)
         }
         setupCapture()
-        btnLp = lpFor(prefs.getInt("bx", sw - 170), prefs.getInt("by", 500))
-        subLp = lpFor(prefs.getInt("cx", sw - 170), prefs.getInt("cy", 680))
-        button = makeButton("訳", 0xCC1565C0.toInt(), btnLp, "bx", "by", { onTap() }, { clearAll() })
-        subBtn = makeButton("自", 0xCC2E7D32.toInt(), subLp, "cx", "cy", { toggleAuto() }, {
-            if (lastText.isNotEmpty()) copy(lastText)
-        })
+        createButton()
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
         return START_NOT_STICKY
     }
 
@@ -182,32 +170,28 @@ class CaptureService : Service() {
         )
     }
 
-    private fun lpFor(px: Int, py: Int) = WindowManager.LayoutParams(
-        150, 150, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
-    ).apply {
-        gravity = Gravity.TOP or Gravity.START
-        x = px.coerceIn(0, sw - 150)
-        y = py.coerceIn(0, sh - 150)
-    }
-
+    // ---------- ボタン（タップでON/OFF、長押しでコピー、ドラッグで移動） ----------
     @SuppressLint("ClickableViewAccessibility")
-    private fun makeButton(
-        label: String, color: Int, lp: WindowManager.LayoutParams,
-        kx: String, ky: String, onTap: () -> Unit, onLong: () -> Unit
-    ): TextView {
+    private fun createButton() {
+        bs = prefs.getString("bsize", "150")?.toIntOrNull() ?: 150
+        btnLp = WindowManager.LayoutParams(
+            bs, bs, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = prefs.getInt("bx", sw - bs - 20).coerceIn(0, sw - bs)
+            y = prefs.getInt("by", 500).coerceIn(0, sh - bs)
+        }
         val tv = TextView(this).apply {
-            text = label
-            textSize = 20f
-            setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(color) }
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL }
         }
         var sx = 0f; var sy = 0f; var ox = 0; var oy = 0; var moved = false; var t0 = 0L
         tv.setOnTouchListener { v, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
-                    sx = e.rawX; sy = e.rawY; ox = lp.x; oy = lp.y
+                    sx = e.rawX; sy = e.rawY; ox = btnLp.x; oy = btnLp.y
                     moved = false; t0 = e.eventTime; true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -215,44 +199,69 @@ class CaptureService : Service() {
                     val dy = e.rawY - sy
                     if (abs(dx) > 20 || abs(dy) > 20) moved = true
                     if (moved) {
-                        lp.x = (ox + dx).toInt().coerceIn(0, sw - 150)
-                        lp.y = (oy + dy).toInt().coerceIn(0, sh - 150)
-                        wm.updateViewLayout(v, lp)
+                        btnLp.x = (ox + dx).toInt().coerceIn(0, sw - bs)
+                        btnLp.y = (oy + dy).toInt().coerceIn(0, sh - bs)
+                        wm.updateViewLayout(v, btnLp)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     if (moved) {
-                        prefs.edit().putInt(kx, lp.x).putInt(ky, lp.y).apply()
-                    } else if (e.eventTime - t0 > 500) onLong() else onTap()
+                        prefs.edit().putInt("bx", btnLp.x).putInt("by", btnLp.y).apply()
+                    } else if (e.eventTime - t0 > 500) {
+                        if (lastText.isNotEmpty()) copy(lastText)
+                    } else toggleAuto()
                     true
                 }
                 else -> false
             }
         }
-        wm.addView(tv, lp)
-        return tv
+        button = tv
+        wm.addView(tv, btnLp)
+        applyStyle()
     }
 
-    // ---------- 自動翻訳ループ ----------
+    private fun applyStyle() {
+        val b = button ?: return
+        bs = prefs.getString("bsize", "150")?.toIntOrNull() ?: 150
+        val color = try {
+            Color.parseColor("#" + (prefs.getString("bcolor", "1565C0") ?: "1565C0"))
+        } catch (_: Exception) { 0xFF1565C0.toInt() }
+        val label = prefs.getString("blabel", "訳")
+        b.text = if (label.isNullOrBlank()) "訳" else label
+        b.textSize = 20f * bs / 150f
+        b.alpha = (prefs.getString("balpha", "90")?.toIntOrNull() ?: 90) / 100f
+        (b.background as GradientDrawable).apply {
+            setColor(color)
+            setStroke(if (auto) 8 else 0, 0xFFFF9800.toInt())   // ONの間は橙色の縁
+        }
+        btnLp.width = bs
+        btnLp.height = bs
+        btnLp.x = btnLp.x.coerceIn(0, sw - bs)
+        btnLp.y = btnLp.y.coerceIn(0, sh - bs)
+        try { wm.updateViewLayout(b, btnLp) } catch (_: Exception) {}
+    }
+
     private fun toggleAuto() {
         auto = !auto
-        (subBtn?.background as? GradientDrawable)?.setColor(if (auto) 0xCCEF6C00.toInt() else 0xCC2E7D32.toInt())
+        gen++
         handler.removeCallbacks(loopRunnable)
         removeLayer()
-        hideChip()
         if (auto) {
             state = SETTLE
             prevThumb = null
             skip = 0
+            firstRun = true
             settleSince = SystemClock.uptimeMillis()
-            Toast.makeText(this, "自動翻訳 ON", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "リアルタイム翻訳 ON", Toast.LENGTH_SHORT).show()
             handler.post(loopRunnable)
         } else {
-            Toast.makeText(this, "自動翻訳 OFF", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "リアルタイム翻訳 OFF", Toast.LENGTH_SHORT).show()
         }
+        applyStyle()
     }
 
+    // ---------- 画面の監視 ----------
     /** 最新フレームを frameBmp に取り込む。新しいフレームが無い（画面が止まっている）ときは前回のまま */
     private fun grab(): Boolean {
         val img = reader?.acquireLatestImage()
@@ -306,36 +315,8 @@ class CaptureService : Service() {
                 prevThumb = null
             }
         } else if (state == SETTLE) {
-            if (d < 0.01f || now - settleSince > 1500) runOcr(false)
+            if (d < 0.01f || now - settleSince > 1500) runOcr()
         }
-    }
-
-    // ---------- 手動（訳ボタン） ----------
-    private fun onTap() {
-        if (manualBusy || state == BUSY) return
-        manualBusy = true
-        removeLayer()
-        hideChip()
-        setHidden(true)
-        handler.postDelayed({
-            grab()
-            setHidden(false)
-            if (frameBmp == null) {
-                Toast.makeText(this, "画面を取得できませんでした", Toast.LENGTH_SHORT).show()
-                manualBusy = false
-            } else runOcr(true)
-        }, 250)
-    }
-
-    private fun setHidden(h: Boolean) {
-        val v = if (h) android.view.View.INVISIBLE else android.view.View.VISIBLE
-        button?.visibility = v
-        subBtn?.visibility = v
-    }
-
-    private fun clearAll() {
-        removeLayer()
-        hideChip()
     }
 
     // ---------- OCR → 翻訳 → 表示 ----------
@@ -347,39 +328,38 @@ class CaptureService : Service() {
     private fun visible(b: Text.TextBlock): Boolean {
         val r = b.boundingBox ?: return false
         if (b.text.none { it.isLetter() }) return false
-        val bt = Rect(btnLp.x, btnLp.y, btnLp.x + 150, btnLp.y + 150)
-        val st = Rect(subLp.x, subLp.y, subLp.x + 150, subLp.y + 150)
-        return !Rect.intersects(r, bt) && !Rect.intersects(r, st)
+        return !Rect.intersects(r, Rect(btnLp.x, btnLp.y, btnLp.x + bs, btnLp.y + bs))
     }
 
-    private fun runOcr(manual: Boolean) {
+    private fun runOcr() {
         state = BUSY
+        val g = gen
         recognize(ocrBitmap()) { r ->
             val blocks = r?.textBlocks?.filter { visible(it) } ?: emptyList()
             if (blocks.isEmpty()) {
-                finishOcr(manual, null, null, "文字が見つかりません")
+                finishOcr(g, null, null, "文字が見つかりません")
             } else {
                 translateBlocks(blocks) { bl, tx ->
                     if (bl.isEmpty()) {
-                        finishOcr(manual, null, null, "翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認）")
-                    } else finishOcr(manual, bl, tx, null)
+                        finishOcr(g, null, null, "翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認）")
+                    } else finishOcr(g, bl, tx, null)
                 }
             }
         }
     }
 
-    private fun finishOcr(manual: Boolean, bl: List<Text.TextBlock>?, tx: List<String>?, msg: String?) {
+    private fun finishOcr(g: Int, bl: List<Text.TextBlock>?, tx: List<String>?, msg: String?) {
+        if (g != gen) return   // OFF/ONし直された古い結果は捨てる
         if (bl != null && tx != null) {
             lastText = tx.joinToString("\n")
-            showOverlay(bl, tx, manual)
-            if (manual) showChip()
-        } else if (manual && msg != null) {
+            showOverlay(bl, tx)
+        } else if (firstRun && msg != null) {
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
+        firstRun = false
         state = WATCH
         prevThumb = null
         skip = 2
-        manualBusy = false
     }
 
     private fun recognize(bmp: Bitmap, done: (Text?) -> Unit) {
@@ -489,7 +469,7 @@ class CaptureService : Service() {
         layer = null
     }
 
-    private fun showOverlay(blocks: List<Text.TextBlock>, texts: List<String>, manual: Boolean) {
+    private fun showOverlay(blocks: List<Text.TextBlock>, texts: List<String>) {
         removeLayer()
         val bmp = frameBmp ?: return
         val fl = FrameLayout(this)
@@ -502,4 +482,16 @@ class CaptureService : Service() {
             val h = (r.height() + 2 * pad).coerceAtMost(sh - top).coerceAtLeast(1)
             val bg = sampleColor(bmp, r)
             val lum = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
-            val t
+            val tv = TextView(this).apply {
+                text = texts[i]
+                setTextColor(if (lum < 140) Color.WHITE else Color.BLACK)
+                setBackgroundColor(bg)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(4, 2, 4, 2)
+                includeFontPadding = false
+                setAutoSizeTextTypeUniformWithConfiguration(16, 80, 2, TypedValue.COMPLEX_UNIT_PX)
+            }
+            fl.addView(tv, FrameLayout.LayoutParams(w, h).apply { leftMargin = left; topMargin = top })
+        }
+        val lp = WindowManager.LayoutParams(
+  
