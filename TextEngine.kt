@@ -2,6 +2,7 @@ package com.example.livetranslate
 
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.graphics.Rect
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.languageid.LanguageIdentification
@@ -16,6 +17,9 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
+
+/** 読み取った文字のかたまり（位置は画面の座標） */
+data class Blk(val rect: Rect, val text: String)
 
 /** 文字の読み取り（OCR）と翻訳を担当 */
 class TextEngine(private val prefs: SharedPreferences) {
@@ -32,19 +36,62 @@ class TextEngine(private val prefs: SharedPreferences) {
     private fun <V> lru(n: Int): MutableMap<String, V> = object : LinkedHashMap<String, V>(128, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, V>?) = size > n
     }
-    private val cache: MutableMap<String, String> = lru(600)
-    private val langCache: MutableMap<String, String> = lru(600)
+    private val cache: MutableMap<String, String> = lru(800)
+    private val langCache: MutableMap<String, String> = lru(800)
 
     fun close() {
         recJa.close(); recZh.close(); recKo.close()
         translators.values.forEach { it.close() }
     }
 
-    fun recognize(bmp: Bitmap, done: (Text?) -> Unit) {
+    /** 読み取り。縮小して速くし、アイコンなどの誤認識を除いた結果を返す */
+    fun recognize(bmp: Bitmap, done: (List<Blk>) -> Unit) {
+        val scale = (prefs.getString("spd", "67")?.toIntOrNull() ?: 67) / 100f
+        val minConf = (prefs.getString("flt", "60")?.toIntOrNull() ?: 60) / 100f
+        val small = scale < 0.99f
+        val src = if (small) {
+            Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true)
+        } else bmp
+        recognizeRaw(src) { r ->
+            if (small) src.recycle()
+            done(toBlocks(r, if (small) scale else 1f, minConf))
+        }
+    }
+
+    private fun conf(l: Text.Line): Float =
+        try { l.javaClass.getMethod("getConfidence").invoke(l) as Float } catch (_: Throwable) { 1f }
+
+    private fun toBlocks(r: Text?, scale: Float, minConf: Float): List<Blk> {
+        if (r == null) return emptyList()
+        val out = ArrayList<Blk>()
+        for (b in r.textBlocks) {
+            val box = b.boundingBox ?: continue
+            val text = b.text
+            val letters = text.count { it.isLetter() }
+            val cjk = text.any { it in '\u3040'..'\u9FFF' || it in '\uAC00'..'\uD7AF' }
+            if (letters < (if (cjk) 2 else 3)) continue
+            val confs = b.lines.map { conf(it) }
+            if (confs.isNotEmpty() && confs.average() < minConf) continue
+            // アイコンの誤認識（短い・ほぼ正方形・1行）を除く
+            if (!cjk && b.lines.size == 1 && text.length <= 6 && box.width() < 1.5f * box.height()) continue
+            out.add(
+                Blk(
+                    Rect(
+                        (box.left / scale).toInt(), (box.top / scale).toInt(),
+                        (box.right / scale).toInt(), (box.bottom / scale).toInt()
+                    ),
+                    text
+                )
+            )
+        }
+        return out
+    }
+
+    private fun recognizeRaw(bmp: Bitmap, done: (Text?) -> Unit) {
         val img = InputImage.fromBitmap(bmp, 0)
         val mode = prefs.getString("ocr", "auto") ?: "auto"
         var m: String? = if (mode == "auto") autoChoice else mode
-        if (mode == "auto" && ++autoRuns % 8 == 0) m = null   // 時々、言語を再判定
+        if (mode == "auto" && ++autoRuns % 10 == 0) m = null   // 時々、言語を再判定
         if (m != null) {
             val rec: TextRecognizer = when (m) { "zh" -> recZh; "ko" -> recKo; else -> recJa }
             rec.process(img).addOnCompleteListener { t ->
@@ -112,7 +159,7 @@ class TextEngine(private val prefs: SharedPreferences) {
     }
 
     /** 各ブロックを翻訳。翻訳不要・失敗のブロックは結果から除く */
-    fun translateBlocks(blocks: List<Text.TextBlock>, cb: (List<Text.TextBlock>, List<String>) -> Unit) {
+    fun translateBlocks(blocks: List<Blk>, cb: (List<Blk>, List<String>) -> Unit) {
         val tgt = prefs.getString("tgt", "ja") ?: "ja"
         val out = arrayOfNulls<String>(blocks.size)
         var left = blocks.size
