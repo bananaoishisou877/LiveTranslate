@@ -7,10 +7,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputFilter
+import android.text.TextWatcher
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -28,6 +32,12 @@ class MainActivity : ComponentActivity() {
         "Indonesia" to "id", "العربية" to "ar", "हिन्दी" to "hi"
     )
     private val ocrModes = listOf("自動" to "auto", "日本語・英語" to "ja", "中国語" to "zh", "韓国語" to "ko")
+    private val colors = listOf(
+        "青" to "1565C0", "緑" to "2E7D32", "赤" to "C62828", "橙" to "EF6C00",
+        "紫" to "6A1B9A", "ピンク" to "D81B60", "黒" to "212121", "グレー" to "616161"
+    )
+    private val sizes = listOf("小" to "110", "中" to "150", "大" to "200", "特大" to "260")
+    private val alphas = listOf("100%" to "100", "90%" to "90", "70%" to "70", "50%" to "50", "30%" to "30")
 
     private val capture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         val data = r.data
@@ -36,7 +46,7 @@ class MainActivity : ComponentActivity() {
                 .putExtra("code", r.resultCode)
                 .putExtra("data", data)
             startForegroundService(i)
-            Toast.makeText(this, "開始しました。他のアプリを開いて「自」で自動翻訳", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "開始しました。他のアプリを開いてボタンをタップ", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -45,17 +55,37 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
+        val prefs = getSharedPreferences("p", MODE_PRIVATE)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(64, 96, 64, 64)
         }
         root.addSpinner("翻訳先の言語", langs, "tgt", "ja")
         root.addSpinner("画面の文字の読み取り（遅いときは言語を固定）", ocrModes, "ocr", "auto")
+
+        root.addView(TextView(this).apply { text = "\nボタンの文字（絵文字もOK・3文字まで）"; textSize = 16f })
+        root.addView(EditText(this).apply {
+            hint = "訳"
+            isSingleLine = true
+            filters = arrayOf(InputFilter.LengthFilter(3))
+            setText(prefs.getString("blabel", "訳"))
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) {
+                    prefs.edit().putString("blabel", s?.toString() ?: "").apply()
+                }
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            })
+        })
+        root.addSpinner("ボタンの色", colors, "bcolor", "1565C0")
+        root.addSpinner("ボタンの大きさ", sizes, "bsize", "150")
+        root.addSpinner("ボタンの透明度（低いほど透ける）", alphas, "balpha", "90")
+
         root.addView(TextView(this).apply {
-            text = "\n緑の「自」: 自動翻訳のオン/オフ（画面が変わるたびに翻訳。オンの間は橙色）\n" +
-                "青い「訳」: その場で1回だけ翻訳（翻訳後に出る「コピー」で文章をコピー）\n" +
-                "「自」を長押しで、最後の翻訳文をコピー。「訳」を長押しで重ね表示を消す。\n" +
-                "ボタンはドラッグで好きな位置に移動できます。\n"
+            text = "\nボタンをタップ: リアルタイム翻訳のオン/オフ（オンの間は橙色の縁）\n" +
+                "ボタンを長押し: 最後の翻訳文をコピー\n" +
+                "ドラッグ: 好きな位置に移動\n" +
+                "ボタンの見た目は、動作中でもここで変えるとすぐ反映されます。\n"
             textSize = 14f
         })
         root.addView(Button(this).apply { text = "開始"; setOnClickListener { start() } })
