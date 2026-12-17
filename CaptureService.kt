@@ -25,11 +25,11 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -44,12 +44,15 @@ import com.google.mlkit.nl.translate.TranslatorOptions
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
 import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import kotlin.math.abs
 
 class CaptureService : Service() {
+
+    companion object { const val WATCH = 0; const val SETTLE = 1; const val BUSY = 2 }
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
@@ -60,15 +63,22 @@ class CaptureService : Service() {
     private var display: VirtualDisplay? = null
     private var button: TextView? = null
     private var subBtn: TextView? = null
-    private var panel: TextView? = null
     private var layer: FrameLayout? = null
-    private var subtitle: SubtitleEngine? = null
     private var chipShown = false
     private var lastText = ""
-    private var busy = false
     private var sw = 0
     private var sh = 0
-    private val hideChipRunnable = Runnable { hideChip() }
+
+    // 自動翻訳の状態
+    private var auto = false
+    private var state = SETTLE
+    private var prevThumb: IntArray? = null
+    private var skip = 0
+    private var settleSince = 0L
+    private var manualBusy = false
+    private var frameBmp: Bitmap? = null
+    private var autoChoice: String? = null
+    private var autoRuns = 0
 
     private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
     private val recJa by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
@@ -76,6 +86,22 @@ class CaptureService : Service() {
     private val recKo by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
     private val langId = LanguageIdentification.getClient()
     private val translators = mutableMapOf<String, Translator>()
+    private val ready = mutableSetOf<String>()
+
+    private fun <V> lru(n: Int): MutableMap<String, V> = object : LinkedHashMap<String, V>(128, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, V>?) = size > n
+    }
+    private val cache: MutableMap<String, String> = lru(600)
+    private val langCache: MutableMap<String, String> = lru(600)
+
+    private val hideChipRunnable = Runnable { hideChip() }
+    private val loopRunnable = object : Runnable {
+        override fun run() {
+            if (!auto) return
+            if (state != BUSY && !manualBusy) tick()
+            handler.postDelayed(this, 200)
+        }
+    }
 
     private val chip by lazy {
         TextView(this).apply {
@@ -128,7 +154,12 @@ class CaptureService : Service() {
             }, handler)
         }
         setupCapture()
-        setupOverlay()
+        btnLp = lpFor(prefs.getInt("bx", sw - 170), prefs.getInt("by", 500))
+        subLp = lpFor(prefs.getInt("cx", sw - 170), prefs.getInt("cy", 680))
+        button = makeButton("訳", 0xCC1565C0.toInt(), btnLp, "bx", "by", { onTap() }, { clearAll() })
+        subBtn = makeButton("自", 0xCC2E7D32.toInt(), subLp, "cx", "cy", { toggleAuto() }, {
+            if (lastText.isNotEmpty()) copy(lastText)
+        })
         return START_NOT_STICKY
     }
 
@@ -203,179 +234,264 @@ class CaptureService : Service() {
         return tv
     }
 
-    private fun setupOverlay() {
-        panel = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(40, 80, 40, 40)
-            setBackgroundColor(0xE6000000.toInt())
-            maxLines = 14
-            visibility = View.GONE
-            setOnClickListener { visibility = View.GONE }
-            setOnLongClickListener { copy(text.toString()); true }
+    // ---------- 自動翻訳ループ ----------
+    private fun toggleAuto() {
+        auto = !auto
+        (subBtn?.background as? GradientDrawable)?.setColor(if (auto) 0xCCEF6C00.toInt() else 0xCC2E7D32.toInt())
+        handler.removeCallbacks(loopRunnable)
+        removeLayer()
+        hideChip()
+        if (auto) {
+            state = SETTLE
+            prevThumb = null
+            skip = 0
+            settleSince = SystemClock.uptimeMillis()
+            Toast.makeText(this, "自動翻訳 ON", Toast.LENGTH_SHORT).show()
+            handler.post(loopRunnable)
+        } else {
+            Toast.makeText(this, "自動翻訳 OFF", Toast.LENGTH_SHORT).show()
         }
-        wm.addView(panel, WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP })
-
-        btnLp = lpFor(prefs.getInt("bx", sw - 170), prefs.getInt("by", 500))
-        subLp = lpFor(prefs.getInt("cx", sw - 170), prefs.getInt("cy", 680))
-        button = makeButton("訳", 0xCC1565C0.toInt(), btnLp, "bx", "by", { onTap() }, { clearAll() })
-        subBtn = makeButton("字", 0xCC2E7D32.toInt(), subLp, "cx", "cy", { toggleSubtitle() }, {})
     }
 
-    // ---------- 音声字幕 ----------
-    private fun toggleSubtitle() {
-        if (subtitle != null) { stopSubtitle(); return }
-        val e = SubtitleEngine(this, wm, projection!!, prefs, ::translateText) { msg ->
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-            stopSubtitle()
+    /** 最新フレームを frameBmp に取り込む。新しいフレームが無い（画面が止まっている）ときは前回のまま */
+    private fun grab(): Boolean {
+        val img = reader?.acquireLatestImage()
+        if (img != null) {
+            val p = img.planes[0]
+            val w = p.rowStride / p.pixelStride
+            val cur = frameBmp
+            val bmp = if (cur == null || cur.width != w || cur.height != img.height) {
+                Bitmap.createBitmap(w, img.height, Bitmap.Config.ARGB_8888).also { frameBmp = it }
+            } else cur
+            bmp.copyPixelsFromBuffer(p.buffer)
+            img.close()
         }
-        subtitle = e
-        setSubActive(true)
-        e.start()
+        return frameBmp != null
     }
 
-    private fun stopSubtitle() {
-        subtitle?.stop()
-        subtitle = null
-        setSubActive(false)
+    private fun thumb(b: Bitmap): IntArray {
+        val t = IntArray(40 * 80)
+        var k = 0
+        for (j in 0 until 80) {
+            val y = (j * sh / 80 + sh / 160).coerceIn(0, b.height - 1)
+            for (i in 0 until 40) {
+                val x = (i * sw / 40 + sw / 80).coerceIn(0, sw - 1)
+                val c = b.getPixel(x, y)
+                t[k++] = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3
+            }
+        }
+        return t
     }
 
-    private fun setSubActive(on: Boolean) {
-        (subBtn?.background as? GradientDrawable)?.setColor(if (on) 0xCCEF6C00.toInt() else 0xCC2E7D32.toInt())
+    private fun diff(a: IntArray, b: IntArray): Float {
+        var n = 0
+        for (i in a.indices) if (abs(a[i] - b[i]) > 24) n++
+        return n.toFloat() / a.size
     }
 
-    // ---------- 画面翻訳 ----------
-    private fun removeLayer() {
-        layer?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        layer = null
+    private fun tick() {
+        if (!grab()) return
+        val th = thumb(frameBmp!!)
+        val prev = prevThumb
+        prevThumb = th
+        if (skip > 0) { skip--; return }
+        if (prev == null) return
+        val d = diff(prev, th)
+        val now = SystemClock.uptimeMillis()
+        if (state == WATCH) {
+            if (d > 0.04f) {            // 画面が変わった → 古い翻訳を消して落ち着くのを待つ
+                removeLayer()
+                state = SETTLE
+                settleSince = now
+                prevThumb = null
+            }
+        } else if (state == SETTLE) {
+            if (d < 0.01f || now - settleSince > 1500) runOcr(false)
+        }
+    }
+
+    // ---------- 手動（訳ボタン） ----------
+    private fun onTap() {
+        if (manualBusy || state == BUSY) return
+        manualBusy = true
+        removeLayer()
+        hideChip()
+        setHidden(true)
+        handler.postDelayed({
+            grab()
+            setHidden(false)
+            if (frameBmp == null) {
+                Toast.makeText(this, "画面を取得できませんでした", Toast.LENGTH_SHORT).show()
+                manualBusy = false
+            } else runOcr(true)
+        }, 250)
+    }
+
+    private fun setHidden(h: Boolean) {
+        val v = if (h) android.view.View.INVISIBLE else android.view.View.VISIBLE
+        button?.visibility = v
+        subBtn?.visibility = v
     }
 
     private fun clearAll() {
         removeLayer()
         hideChip()
-        panel?.visibility = View.GONE
     }
 
-    private fun setHidden(h: Boolean) {
-        val v = if (h) View.INVISIBLE else View.VISIBLE
-        button?.visibility = v
-        subBtn?.visibility = v
-        subtitle?.setVisible(!h)
+    // ---------- OCR → 翻訳 → 表示 ----------
+    private fun ocrBitmap(): Bitmap {
+        val b = frameBmp!!
+        return if (b.width == sw && b.height == sh) b else Bitmap.createBitmap(b, 0, 0, sw, minOf(sh, b.height))
     }
 
-    private fun onTap() {
-        if (busy) return
-        busy = true
-        removeLayer()
-        hideChip()
-        panel?.visibility = View.GONE
-        setHidden(true)
-        handler.postDelayed({ capture() }, 250)
+    private fun visible(b: Text.TextBlock): Boolean {
+        val r = b.boundingBox ?: return false
+        if (b.text.none { it.isLetter() }) return false
+        val bt = Rect(btnLp.x, btnLp.y, btnLp.x + 150, btnLp.y + 150)
+        val st = Rect(subLp.x, subLp.y, subLp.x + 150, subLp.y + 150)
+        return !Rect.intersects(r, bt) && !Rect.intersects(r, st)
     }
 
-    private fun capture() {
-        val img = reader?.acquireLatestImage()
-        if (img == null) { finish("画面を取得できませんでした"); return }
-        val p = img.planes[0]
-        val pad = p.rowStride - p.pixelStride * img.width
-        val full = Bitmap.createBitmap(img.width + pad / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
-        full.copyPixelsFromBuffer(p.buffer)
-        val bmp = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
-        img.close()
-        setHidden(false)
-
-        recognize(bmp) { r ->
-            val blocks = r?.textBlocks?.filter { it.text.isNotBlank() && it.boundingBox != null } ?: emptyList()
-            if (blocks.isEmpty()) finish("文字が見つかりません") else translateBlocks(bmp, blocks, r!!.text)
-        }
-    }
-
-    private fun recognize(bmp: Bitmap, done: (Text?) -> Unit) {
-        val img = InputImage.fromBitmap(bmp, 0)
-        when (prefs.getString("ocr", "auto")) {
-            "ja" -> recJa.process(img).addOnCompleteListener { done(if (it.isSuccessful) it.result else null) }
-            "zh" -> recZh.process(img).addOnCompleteListener { done(if (it.isSuccessful) it.result else null) }
-            "ko" -> recKo.process(img).addOnCompleteListener { done(if (it.isSuccessful) it.result else null) }
-            else -> {
-                val tj = recJa.process(img)
-                val tz = recZh.process(img)
-                val tk = recKo.process(img)
-                Tasks.whenAll(tj, tz, tk).addOnCompleteListener {
-                    val j: Text? = if (tj.isSuccessful) tj.result else null
-                    val z: Text? = if (tz.isSuccessful) tz.result else null
-                    val k: Text? = if (tk.isSuccessful) tk.result else null
-                    val hangul = k?.text?.count { c -> c in '\uAC00'..'\uD7AF' } ?: 0
-                    val kana = j?.text?.count { c -> c in '\u3040'..'\u30FF' } ?: 0
-                    val han = z?.text?.count { c -> c in '\u4E00'..'\u9FFF' } ?: 0
-                    val jLen = j?.text?.length ?: 0
-                    done(
-                        when {
-                            k != null && hangul >= 3 && hangul > kana -> k
-                            j != null && kana >= 3 && kana * 10 >= jLen -> j
-                            z != null && han >= 3 -> z
-                            else -> j ?: z ?: k
-                        }
-                    )
+    private fun runOcr(manual: Boolean) {
+        state = BUSY
+        recognize(ocrBitmap()) { r ->
+            val blocks = r?.textBlocks?.filter { visible(it) } ?: emptyList()
+            if (blocks.isEmpty()) {
+                finishOcr(manual, null, null, "文字が見つかりません")
+            } else {
+                translateBlocks(blocks) { bl, tx ->
+                    if (bl.isEmpty()) {
+                        finishOcr(manual, null, null, "翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認）")
+                    } else finishOcr(manual, bl, tx, null)
                 }
             }
         }
     }
 
-    /** 1つの文を翻訳。翻訳不要（すでに翻訳先の言語）や失敗のときは cb(null) */
+    private fun finishOcr(manual: Boolean, bl: List<Text.TextBlock>?, tx: List<String>?, msg: String?) {
+        if (bl != null && tx != null) {
+            lastText = tx.joinToString("\n")
+            showOverlay(bl, tx, manual)
+            if (manual) showChip()
+        } else if (manual && msg != null) {
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        state = WATCH
+        prevThumb = null
+        skip = 2
+        manualBusy = false
+    }
+
+    private fun recognize(bmp: Bitmap, done: (Text?) -> Unit) {
+        val img = InputImage.fromBitmap(bmp, 0)
+        val mode = prefs.getString("ocr", "auto") ?: "auto"
+        var m: String? = if (mode == "auto") autoChoice else mode
+        if (mode == "auto" && ++autoRuns % 8 == 0) m = null   // 時々、言語を再判定
+        if (m != null) {
+            val rec: TextRecognizer = when (m) { "zh" -> recZh; "ko" -> recKo; else -> recJa }
+            rec.process(img).addOnCompleteListener { t ->
+                val r: Text? = if (t.isSuccessful) t.result else null
+                if (mode == "auto" && (r?.text?.length ?: 0) < 3) autoChoice = null
+                done(r)
+            }
+            return
+        }
+        val tj = recJa.process(img)
+        val tz = recZh.process(img)
+        val tk = recKo.process(img)
+        Tasks.whenAll(tj, tz, tk).addOnCompleteListener {
+            val j: Text? = if (tj.isSuccessful) tj.result else null
+            val z: Text? = if (tz.isSuccessful) tz.result else null
+            val k: Text? = if (tk.isSuccessful) tk.result else null
+            val hangul = k?.text?.count { c -> c in '\uAC00'..'\uD7AF' } ?: 0
+            val kana = j?.text?.count { c -> c in '\u3040'..'\u30FF' } ?: 0
+            val han = z?.text?.count { c -> c in '\u4E00'..'\u9FFF' } ?: 0
+            val jLen = j?.text?.length ?: 0
+            val pick = when {
+                k != null && hangul >= 3 && hangul > kana -> "ko"
+                j != null && kana >= 3 && kana * 10 >= jLen -> "ja"
+                z != null && han >= 3 -> "zh"
+                else -> "ja"
+            }
+            if (mode == "auto") autoChoice = pick
+            val chosen: Text? = when (pick) { "ko" -> k; "zh" -> z; else -> j }
+            done(chosen ?: j ?: z ?: k)
+        }
+    }
+
+    private fun guessLang(text: String, cb: (String) -> Unit) {
+        if (text.any { it in '\u3040'..'\u30FF' }) { cb("ja"); return }
+        if (text.any { it in '\uAC00'..'\uD7AF' }) { cb("ko"); return }
+        val hit = langCache[text]
+        if (hit != null) { cb(hit); return }
+        langId.identifyLanguage(text).addOnCompleteListener { t ->
+            val fb = if (text.any { it in '\u4E00'..'\u9FFF' }) "zh" else "en"
+            val tag = if (t.isSuccessful && t.result != "und") t.result.substringBefore('-') else fb
+            langCache[text] = tag
+            cb(tag)
+        }
+    }
+
+    /** 成功: 翻訳文 / 翻訳不要（すでに翻訳先の言語）: "" / 失敗: null */
     private fun translateText(text: String, srcTag: String, tgtTag: String, cb: (String?) -> Unit) {
         val src = TranslateLanguage.fromLanguageTag(srcTag)
         val tgt = TranslateLanguage.fromLanguageTag(tgtTag)
-        if (src == null || tgt == null || src == tgt) { cb(null); return }
-        val tr = translators.getOrPut("$src>$tgt") {
+        if (src == null || tgt == null) { cb(null); return }
+        if (src == tgt) { cb(""); return }
+        val key = "$src>$tgt"
+        val tr = translators.getOrPut(key) {
             Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build())
         }
+        val run = {
+            tr.translate(text)
+                .addOnSuccessListener { cb(it) }
+                .addOnFailureListener { cb(null) }
+        }
+        if (key in ready) { run(); return }
         tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
-            .addOnSuccessListener {
-                tr.translate(text)
-                    .addOnSuccessListener { cb(it) }
-                    .addOnFailureListener { cb(null) }
-            }
+            .addOnSuccessListener { ready.add(key); run() }
             .addOnFailureListener { cb(null) }
     }
 
-    private fun translateBlocks(bmp: Bitmap, blocks: List<Text.TextBlock>, all: String) {
+    private fun translateBlocks(blocks: List<Text.TextBlock>, cb: (List<Text.TextBlock>, List<String>) -> Unit) {
         val tgt = prefs.getString("tgt", "ja") ?: "ja"
-        langId.identifyLanguage(all).addOnCompleteListener { t ->
-            val page = (if (t.isSuccessful && t.result != "und") t.result else "en").substringBefore('-')
-            val out = arrayOfNulls<String>(blocks.size)
-            var left = blocks.size
-            blocks.forEachIndexed { i, b ->
-                langId.identifyLanguage(b.text).addOnCompleteListener { lt ->
-                    val tag = (if (lt.isSuccessful && lt.result != "und") lt.result else page).substringBefore('-')
-                    translateText(b.text.replace("\n", " "), tag, tgt) { res ->
+        val out = arrayOfNulls<String>(blocks.size)
+        var left = blocks.size
+        fun done() {
+            left--
+            if (left == 0) {
+                val idx = blocks.indices.filter { !out[it].isNullOrEmpty() }
+                cb(idx.map { blocks[it] }, idx.map { out[it]!! })
+            }
+        }
+        blocks.forEachIndexed { i, b ->
+            val key = b.text.replace("\n", " ").trim()
+            val ck = "$tgt|$key"
+            val hit = cache[ck]
+            if (hit != null) {
+                out[i] = hit
+                done()
+            } else {
+                guessLang(key) { src ->
+                    translateText(key, src, tgt) { res ->
+                        if (res != null) cache[ck] = res
                         out[i] = res
-                        left--
-                        if (left == 0) {
-                            val idx = blocks.indices.filter { out[it] != null }
-                            if (idx.isEmpty()) {
-                                finish("翻訳する文字がありません（すでに翻訳先の言語か、言語データ未取得。ネット接続も確認してください）")
-                            } else {
-                                render(bmp, idx.map { blocks[it] }, idx.map { out[it]!! })
-                            }
-                        }
+                        done()
                     }
                 }
             }
         }
     }
 
-    private fun render(bmp: Bitmap, blocks: List<Text.TextBlock>, texts: List<String>) {
-        lastText = texts.joinToString("\n")
-        if (prefs.getBoolean("copy", false)) copy(lastText)
-        if (prefs.getString("mode", "overlay") == "panel") finish(lastText) else showOverlay(bmp, blocks, texts)
-        showChip()
+    // ---------- 重ね表示 ----------
+    private fun removeLayer() {
+        layer?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        layer = null
     }
 
-    private fun showOverlay(bmp: Bitmap, blocks: List<Text.TextBlock>, texts: List<String>) {
+    private fun showOverlay(blocks: List<Text.TextBlock>, texts: List<String>, manual: Boolean) {
+        removeLayer()
+        val bmp = frameBmp ?: return
         val fl = FrameLayout(this)
         blocks.forEachIndexed { i, b ->
             val r = b.boundingBox!!
@@ -386,101 +502,4 @@ class CaptureService : Service() {
             val h = (r.height() + 2 * pad).coerceAtMost(sh - top).coerceAtLeast(1)
             val bg = sampleColor(bmp, r)
             val lum = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
-            val tv = TextView(this).apply {
-                text = texts[i]
-                setTextColor(if (lum < 140) Color.WHITE else Color.BLACK)
-                setBackgroundColor(bg)
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(4, 2, 4, 2)
-                includeFontPadding = false
-                setAutoSizeTextTypeUniformWithConfiguration(16, 80, 2, TypedValue.COMPLEX_UNIT_PX)
-            }
-            fl.addView(tv, FrameLayout.LayoutParams(w, h).apply { leftMargin = left; topMargin = top })
-        }
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            if (Build.VERSION.SDK_INT >= 28) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
-        wm.addView(fl, lp)
-        layer = fl
-        // ボタンを重ね表示の上に出し直す
-        button?.let { try { wm.removeView(it) } catch (_: Exception) {}; wm.addView(it, btnLp) }
-        subBtn?.let { try { wm.removeView(it) } catch (_: Exception) {}; wm.addView(it, subLp) }
-        busy = false
-    }
-
-    private fun sampleColor(bmp: Bitmap, r: Rect): Int {
-        val xs = intArrayOf(r.left + 2, r.right - 2)
-        val ys = intArrayOf(r.top + 2, r.bottom - 2)
-        var rr = 0; var gg = 0; var bb = 0; var n = 0
-        for (x in xs) for (y in ys) {
-            val c = bmp.getPixel(x.coerceIn(0, bmp.width - 1), y.coerceIn(0, bmp.height - 1))
-            rr += Color.red(c); gg += Color.green(c); bb += Color.blue(c); n++
-        }
-        return Color.rgb(rr / n, gg / n, bb / n)
-    }
-
-    // ---------- コピー用チップ ----------
-    private fun showChip() {
-        hideChip()
-        val onLeft = btnLp.x > sw / 2
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = if (onLeft) (btnLp.x - 240).coerceAtLeast(0) else btnLp.x + 160
-            y = btnLp.y + 40
-        }
-        wm.addView(chip, lp)
-        chipShown = true
-        handler.postDelayed(hideChipRunnable, 10000)
-    }
-
-    private fun hideChip() {
-        handler.removeCallbacks(hideChipRunnable)
-        if (chipShown) {
-            try { wm.removeView(chip) } catch (_: Exception) {}
-            chipShown = false
-        }
-    }
-
-    private fun copy(s: String) {
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText("translation", s))
-        Toast.makeText(this, "コピーしました", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun finish(msg: String) {
-        handler.post {
-            setHidden(false)
-            panel?.text = msg
-            panel?.visibility = View.VISIBLE
-            busy = false
-        }
-    }
-
-    override fun onDestroy() {
-        stopSubtitle()
-        hideChip()
-        removeLayer()
-        button?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        subBtn?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        panel?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        display?.release()
-        reader?.close()
-        projection?.stop()
-        recJa.close(); recZh.close(); recKo.close()
-        translators.values.forEach { it.close() }
-        super.onDestroy()
-    }
-}
+            val t
