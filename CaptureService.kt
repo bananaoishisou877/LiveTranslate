@@ -28,27 +28,12 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import android.util.DisplayMetrics
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
-import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
-import com.google.android.gms.tasks.Tasks
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.nl.languageid.LanguageIdentification
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
-import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.TextRecognizer
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
-import com.google.mlkit.vision.text.korean.KoreanTextRecognizerOptions
 import kotlin.math.abs
 
 class CaptureService : Service() {
@@ -58,11 +43,13 @@ class CaptureService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
     private lateinit var btnLp: WindowManager.LayoutParams
+    private lateinit var overlay: OverlayRenderer
+    private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
+    private val engine by lazy { TextEngine(prefs) }
     private var projection: MediaProjection? = null
     private var reader: ImageReader? = null
     private var display: VirtualDisplay? = null
     private var button: TextView? = null
-    private var layer: FrameLayout? = null
     private var lastText = ""
     private var sw = 0
     private var sh = 0
@@ -77,22 +64,6 @@ class CaptureService : Service() {
     private var skip = 0
     private var settleSince = 0L
     private var frameBmp: Bitmap? = null
-    private var autoChoice: String? = null
-    private var autoRuns = 0
-
-    private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
-    private val recJa by lazy { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
-    private val recZh by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
-    private val recKo by lazy { TextRecognition.getClient(KoreanTextRecognizerOptions.Builder().build()) }
-    private val langId = LanguageIdentification.getClient()
-    private val translators = mutableMapOf<String, Translator>()
-    private val ready = mutableSetOf<String>()
-
-    private fun <V> lru(n: Int): MutableMap<String, V> = object : LinkedHashMap<String, V>(128, 0.75f, true) {
-        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, V>?) = size > n
-    }
-    private val cache: MutableMap<String, String> = lru(600)
-    private val langCache: MutableMap<String, String> = lru(600)
 
     private val loopRunnable = object : Runnable {
         override fun run() {
@@ -139,6 +110,7 @@ class CaptureService : Service() {
         if (data == null) { stopSelf(); return START_NOT_STICKY }
 
         wm = getSystemService(WindowManager::class.java)
+        overlay = OverlayRenderer(this, wm)
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(code, data).also {
             it.registerCallback(object : MediaProjection.Callback() {
@@ -246,7 +218,7 @@ class CaptureService : Service() {
         auto = !auto
         gen++
         handler.removeCallbacks(loopRunnable)
-        removeLayer()
+        overlay.remove()
         if (auto) {
             state = SETTLE
             prevThumb = null
@@ -309,7 +281,7 @@ class CaptureService : Service() {
         val now = SystemClock.uptimeMillis()
         if (state == WATCH) {
             if (d > 0.04f) {            // 画面が変わった → 古い翻訳を消して落ち着くのを待つ
-                removeLayer()
+                overlay.remove()
                 state = SETTLE
                 settleSince = now
                 prevThumb = null
@@ -334,12 +306,12 @@ class CaptureService : Service() {
     private fun runOcr() {
         state = BUSY
         val g = gen
-        recognize(ocrBitmap()) { r ->
+        engine.recognize(ocrBitmap()) { r ->
             val blocks = r?.textBlocks?.filter { visible(it) } ?: emptyList()
             if (blocks.isEmpty()) {
                 finishOcr(g, null, null, "文字が見つかりません")
             } else {
-                translateBlocks(blocks) { bl, tx ->
+                engine.translateBlocks(blocks) { bl, tx ->
                     if (bl.isEmpty()) {
                         finishOcr(g, null, null, "翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認）")
                     } else finishOcr(g, bl, tx, null)
@@ -350,9 +322,10 @@ class CaptureService : Service() {
 
     private fun finishOcr(g: Int, bl: List<Text.TextBlock>?, tx: List<String>?, msg: String?) {
         if (g != gen) return   // OFF/ONし直された古い結果は捨てる
-        if (bl != null && tx != null) {
+        val bmp = frameBmp
+        if (bl != null && tx != null && bmp != null) {
             lastText = tx.joinToString("\n")
-            showOverlay(bl, tx)
+            overlay.show(bmp, sw, sh, bl, tx)
         } else if (firstRun && msg != null) {
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
@@ -362,136 +335,23 @@ class CaptureService : Service() {
         skip = 2
     }
 
-    private fun recognize(bmp: Bitmap, done: (Text?) -> Unit) {
-        val img = InputImage.fromBitmap(bmp, 0)
-        val mode = prefs.getString("ocr", "auto") ?: "auto"
-        var m: String? = if (mode == "auto") autoChoice else mode
-        if (mode == "auto" && ++autoRuns % 8 == 0) m = null   // 時々、言語を再判定
-        if (m != null) {
-            val rec: TextRecognizer = when (m) { "zh" -> recZh; "ko" -> recKo; else -> recJa }
-            rec.process(img).addOnCompleteListener { t ->
-                val r: Text? = if (t.isSuccessful) t.result else null
-                if (mode == "auto" && (r?.text?.length ?: 0) < 3) autoChoice = null
-                done(r)
-            }
-            return
-        }
-        val tj = recJa.process(img)
-        val tz = recZh.process(img)
-        val tk = recKo.process(img)
-        Tasks.whenAll(tj, tz, tk).addOnCompleteListener {
-            val j: Text? = if (tj.isSuccessful) tj.result else null
-            val z: Text? = if (tz.isSuccessful) tz.result else null
-            val k: Text? = if (tk.isSuccessful) tk.result else null
-            val hangul = k?.text?.count { c -> c in '\uAC00'..'\uD7AF' } ?: 0
-            val kana = j?.text?.count { c -> c in '\u3040'..'\u30FF' } ?: 0
-            val han = z?.text?.count { c -> c in '\u4E00'..'\u9FFF' } ?: 0
-            val jLen = j?.text?.length ?: 0
-            val pick = when {
-                k != null && hangul >= 3 && hangul > kana -> "ko"
-                j != null && kana >= 3 && kana * 10 >= jLen -> "ja"
-                z != null && han >= 3 -> "zh"
-                else -> "ja"
-            }
-            if (mode == "auto") autoChoice = pick
-            val chosen: Text? = when (pick) { "ko" -> k; "zh" -> z; else -> j }
-            done(chosen ?: j ?: z ?: k)
-        }
+    private fun copy(s: String) {
+        val cm = getSystemService(ClipboardManager::class.java)
+        cm.setPrimaryClip(ClipData.newPlainText("translation", s))
+        Toast.makeText(this, "翻訳文をコピーしました", Toast.LENGTH_SHORT).show()
     }
 
-    private fun guessLang(text: String, cb: (String) -> Unit) {
-        if (text.any { it in '\u3040'..'\u30FF' }) { cb("ja"); return }
-        if (text.any { it in '\uAC00'..'\uD7AF' }) { cb("ko"); return }
-        val hit = langCache[text]
-        if (hit != null) { cb(hit); return }
-        langId.identifyLanguage(text).addOnCompleteListener { t ->
-            val fb = if (text.any { it in '\u4E00'..'\u9FFF' }) "zh" else "en"
-            val tag = if (t.isSuccessful && t.result != "und") t.result.substringBefore('-') else fb
-            langCache[text] = tag
-            cb(tag)
-        }
+    override fun onDestroy() {
+        auto = false
+        gen++
+        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+        handler.removeCallbacksAndMessages(null)
+        if (::overlay.isInitialized) overlay.remove()
+        button?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        display?.release()
+        reader?.close()
+        projection?.stop()
+        engine.close()
+        super.onDestroy()
     }
-
-    /** 成功: 翻訳文 / 翻訳不要（すでに翻訳先の言語）: "" / 失敗: null */
-    private fun translateText(text: String, srcTag: String, tgtTag: String, cb: (String?) -> Unit) {
-        val src = TranslateLanguage.fromLanguageTag(srcTag)
-        val tgt = TranslateLanguage.fromLanguageTag(tgtTag)
-        if (src == null || tgt == null) { cb(null); return }
-        if (src == tgt) { cb(""); return }
-        val key = "$src>$tgt"
-        val tr = translators.getOrPut(key) {
-            Translation.getClient(TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage(tgt).build())
-        }
-        val run = {
-            tr.translate(text)
-                .addOnSuccessListener { cb(it) }
-                .addOnFailureListener { cb(null) }
-        }
-        if (key in ready) { run(); return }
-        tr.downloadModelIfNeeded(DownloadConditions.Builder().build())
-            .addOnSuccessListener { ready.add(key); run() }
-            .addOnFailureListener { cb(null) }
-    }
-
-    private fun translateBlocks(blocks: List<Text.TextBlock>, cb: (List<Text.TextBlock>, List<String>) -> Unit) {
-        val tgt = prefs.getString("tgt", "ja") ?: "ja"
-        val out = arrayOfNulls<String>(blocks.size)
-        var left = blocks.size
-        fun done() {
-            left--
-            if (left == 0) {
-                val idx = blocks.indices.filter { !out[it].isNullOrEmpty() }
-                cb(idx.map { blocks[it] }, idx.map { out[it]!! })
-            }
-        }
-        blocks.forEachIndexed { i, b ->
-            val key = b.text.replace("\n", " ").trim()
-            val ck = "$tgt|$key"
-            val hit = cache[ck]
-            if (hit != null) {
-                out[i] = hit
-                done()
-            } else {
-                guessLang(key) { src ->
-                    translateText(key, src, tgt) { res ->
-                        if (res != null) cache[ck] = res
-                        out[i] = res
-                        done()
-                    }
-                }
-            }
-        }
-    }
-
-    // ---------- 重ね表示 ----------
-    private fun removeLayer() {
-        layer?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        layer = null
-    }
-
-    private fun showOverlay(blocks: List<Text.TextBlock>, texts: List<String>) {
-        removeLayer()
-        val bmp = frameBmp ?: return
-        val fl = FrameLayout(this)
-        blocks.forEachIndexed { i, b ->
-            val r = b.boundingBox!!
-            val pad = 6
-            val left = (r.left - pad).coerceIn(0, sw - 1)
-            val top = (r.top - pad).coerceIn(0, sh - 1)
-            val w = (r.width() + 2 * pad).coerceAtMost(sw - left).coerceAtLeast(1)
-            val h = (r.height() + 2 * pad).coerceAtMost(sh - top).coerceAtLeast(1)
-            val bg = sampleColor(bmp, r)
-            val lum = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
-            val tv = TextView(this).apply {
-                text = texts[i]
-                setTextColor(if (lum < 140) Color.WHITE else Color.BLACK)
-                setBackgroundColor(bg)
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(4, 2, 4, 2)
-                includeFontPadding = false
-                setAutoSizeTextTypeUniformWithConfiguration(16, 80, 2, TypedValue.COMPLEX_UNIT_PX)
-            }
-            fl.addView(tv, FrameLayout.LayoutParams(w, h).apply { leftMargin = left; topMargin = top })
-        }
-        val lp = WindowManager.LayoutParams(
-  
+}
