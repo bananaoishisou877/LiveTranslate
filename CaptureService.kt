@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
@@ -33,12 +34,9 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.widget.TextView
 import android.widget.Toast
-import com.google.mlkit.vision.text.Text
 import kotlin.math.abs
 
 class CaptureService : Service() {
-
-    companion object { const val WATCH = 0; const val SETTLE = 1; const val BUSY = 2 }
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var wm: WindowManager
@@ -59,17 +57,19 @@ class CaptureService : Service() {
     private var auto = false
     private var gen = 0
     private var firstRun = true
-    private var state = SETTLE
+    private var inFlight = false
+    private var cycleBusy = false
+    private var hasResult = false
     private var prevThumb: IntArray? = null
     private var skip = 0
-    private var settleSince = 0L
     private var frameBmp: Bitmap? = null
+    private var cleanBmp: Bitmap? = null
 
     private val loopRunnable = object : Runnable {
         override fun run() {
             if (!auto) return
-            if (state != BUSY) tick()
-            handler.postDelayed(this, 200)
+            if (!inFlight && !cycleBusy) tick()
+            handler.postDelayed(this, 100)
         }
     }
 
@@ -220,11 +220,12 @@ class CaptureService : Service() {
         handler.removeCallbacks(loopRunnable)
         overlay.remove()
         if (auto) {
-            state = SETTLE
+            inFlight = false
+            cycleBusy = false
+            hasResult = false
             prevThumb = null
             skip = 0
             firstRun = true
-            settleSince = SystemClock.uptimeMillis()
             Toast.makeText(this, "リアルタイム翻訳 ON", Toast.LENGTH_SHORT).show()
             handler.post(loopRunnable)
         } else {
@@ -270,67 +271,70 @@ class CaptureService : Service() {
         return n.toFloat() / a.size
     }
 
+    /** 画面が変わったら（スクロール中も）撮り直して翻訳し続ける */
     private fun tick() {
         if (!grab()) return
         val th = thumb(frameBmp!!)
         val prev = prevThumb
         prevThumb = th
         if (skip > 0) { skip--; return }
-        if (prev == null) return
-        val d = diff(prev, th)
-        val now = SystemClock.uptimeMillis()
-        if (state == WATCH) {
-            if (d > 0.04f) {            // 画面が変わった → 古い翻訳を消して落ち着くのを待つ
-                overlay.remove()
-                state = SETTLE
-                settleSince = now
-                prevThumb = null
-            }
-        } else if (state == SETTLE) {
-            if (d < 0.01f || now - settleSince > 1500) runOcr()
-        }
+        if (prev == null) { if (!hasResult) captureClean(); return }
+        if (diff(prev, th) > 0.012f) captureClean()
     }
 
-    // ---------- OCR → 翻訳 → 表示 ----------
-    private fun ocrBitmap(): Bitmap {
-        val b = frameBmp!!
-        return if (b.width == sw && b.height == sh) b else Bitmap.createBitmap(b, 0, 0, sw, minOf(sh, b.height))
-    }
-
-    private fun visible(b: Text.TextBlock): Boolean {
-        val r = b.boundingBox ?: return false
-        if (b.text.none { it.isLetter() }) return false
-        return !Rect.intersects(r, Rect(btnLp.x, btnLp.y, btnLp.x + bs, btnLp.y + bs))
-    }
-
-    private fun runOcr() {
-        state = BUSY
+    /** 重ね表示があるときは一瞬だけ隠して、元の画面をきれいに撮る */
+    private fun captureClean() {
+        cycleBusy = true
         val g = gen
-        engine.recognize(ocrBitmap()) { r ->
-            val blocks = r?.textBlocks?.filter { visible(it) } ?: emptyList()
+        if (overlay.hasLayer()) {
+            overlay.setVisible(false)
+            handler.postDelayed({ doCapture(g) }, 100)
+        } else doCapture(g)
+    }
+
+    private fun doCapture(g: Int) {
+        if (g != gen) { overlay.setVisible(true); cycleBusy = false; return }
+        grab()
+        val f = frameBmp
+        overlay.setVisible(true)
+        cycleBusy = false
+        if (f == null) return
+        val c = cleanBmp ?: Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888).also { cleanBmp = it }
+        Canvas(c).drawBitmap(f, 0f, 0f, null)
+        runPipeline(g, c)
+    }
+
+    private fun buttonRect() = Rect(btnLp.x, btnLp.y, btnLp.x + bs, btnLp.y + bs)
+
+    private fun runPipeline(g: Int, bmp: Bitmap) {
+        inFlight = true
+        engine.recognize(bmp) { all ->
+            val blocks = all.filter { !Rect.intersects(it.rect, buttonRect()) }
             if (blocks.isEmpty()) {
-                finishOcr(g, null, null, "文字が見つかりません")
+                finish(g, null, null, "文字が見つかりません")
             } else {
                 engine.translateBlocks(blocks) { bl, tx ->
                     if (bl.isEmpty()) {
-                        finishOcr(g, null, null, "翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認）")
-                    } else finishOcr(g, bl, tx, null)
+                        finish(g, null, null, "翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認）")
+                    } else finish(g, bl, tx, null)
                 }
             }
         }
     }
 
-    private fun finishOcr(g: Int, bl: List<Text.TextBlock>?, tx: List<String>?, msg: String?) {
+    private fun finish(g: Int, bl: List<Blk>?, tx: List<String>?, msg: String?) {
         if (g != gen) return   // OFF/ONし直された古い結果は捨てる
-        val bmp = frameBmp
+        val bmp = cleanBmp
         if (bl != null && tx != null && bmp != null) {
             lastText = tx.joinToString("\n")
             overlay.show(bmp, sw, sh, bl, tx)
-        } else if (firstRun && msg != null) {
-            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        } else {
+            overlay.remove()
+            if (firstRun && msg != null) Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
         firstRun = false
-        state = WATCH
+        hasResult = true
+        inFlight = false
         prevThumb = null
         skip = 2
     }
