@@ -124,3 +124,4 @@ class MainActivity : ComponentActivity() {
         capture.launch(mpm.createScreenCaptureIntent())
     }
 }
+
