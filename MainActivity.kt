@@ -32,6 +32,8 @@ class MainActivity : ComponentActivity() {
         "Indonesia" to "id", "العربية" to "ar", "हिन्दी" to "hi"
     )
     private val ocrModes = listOf("自動" to "auto", "日本語・英語" to "ja", "中国語" to "zh", "韓国語" to "ko")
+    private val speeds = listOf("標準" to "100", "速い" to "67", "最速" to "50")
+    private val filters = listOf("弱" to "40", "標準" to "60", "強" to "75")
     private val colors = listOf(
         "青" to "1565C0", "緑" to "2E7D32", "赤" to "C62828", "橙" to "EF6C00",
         "紫" to "6A1B9A", "ピンク" to "D81B60", "黒" to "212121", "グレー" to "616161"
@@ -62,6 +64,8 @@ class MainActivity : ComponentActivity() {
         }
         root.addSpinner("翻訳先の言語", langs, "tgt", "ja")
         root.addSpinner("画面の文字の読み取り（遅いときは言語を固定）", ocrModes, "ocr", "auto")
+        root.addSpinner("処理速度（速いほど軽いが、小さい文字は読みにくい）", speeds, "spd", "67")
+        root.addSpinner("誤認識の除外（強いほど、アイコンを文字と間違えにくい）", filters, "flt", "60")
 
         root.addView(TextView(this).apply { text = "\nボタンの文字（絵文字もOK・3文字まで）"; textSize = 16f })
         root.addView(EditText(this).apply {
@@ -83,6 +87,7 @@ class MainActivity : ComponentActivity() {
 
         root.addView(TextView(this).apply {
             text = "\nボタンをタップ: リアルタイム翻訳のオン/オフ（オンの間は橙色の縁）\n" +
+                "オンの間は、画面が変わるたびに（スクロール中も）翻訳し続けます。\n" +
                 "ボタンを長押し: 最後の翻訳文をコピー\n" +
                 "ドラッグ: 好きな位置に移動\n" +
                 "ボタンの見た目は、動作中でもここで変えるとすぐ反映されます。\n"
@@ -124,4 +129,3 @@ class MainActivity : ComponentActivity() {
         capture.launch(mpm.createScreenCaptureIntent())
     }
 }
-
