@@ -8,26 +8,33 @@ import android.graphics.Rect
 import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
-import com.google.mlkit.vision.text.Text
 
 /** 翻訳文を元の文字の位置に重ねて表示する */
 class OverlayRenderer(private val ctx: Context, private val wm: WindowManager) {
 
     private var layer: FrameLayout? = null
 
+    fun hasLayer() = layer != null
+
+    fun setVisible(v: Boolean) {
+        layer?.visibility = if (v) View.VISIBLE else View.INVISIBLE
+    }
+
     fun remove() {
         layer?.let { try { wm.removeView(it) } catch (_: Exception) {} }
         layer = null
     }
 
-    fun show(bmp: Bitmap, sw: Int, sh: Int, blocks: List<Text.TextBlock>, texts: List<String>) {
-        remove()
+    /** 新しい表示を先に出してから古い表示を消す（ちらつき防止） */
+    fun show(bmp: Bitmap, sw: Int, sh: Int, blocks: List<Blk>, texts: List<String>) {
+        val old = layer
         val fl = FrameLayout(ctx)
         blocks.forEachIndexed { i, b ->
-            val r = b.boundingBox ?: return@forEachIndexed
+            val r = b.rect
             val pad = 6
             val left = (r.left - pad).coerceIn(0, sw - 1)
             val top = (r.top - pad).coerceIn(0, sh - 1)
@@ -63,6 +70,7 @@ class OverlayRenderer(private val ctx: Context, private val wm: WindowManager) {
         }
         wm.addView(fl, lp)
         layer = fl
+        old?.let { try { wm.removeView(it) } catch (_: Exception) {} }
     }
 
     private fun sampleColor(bmp: Bitmap, r: Rect, sw: Int): Int {
