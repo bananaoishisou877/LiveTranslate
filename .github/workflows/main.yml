@@ -15,8 +15,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.7
-      - run: gradle assembleDebug
+      - run: cd "$(dirname "$(find . -name settings.gradle.kts | head -1)")" && gradle assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: LiveTranslate-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: "**/app-debug.apk"
