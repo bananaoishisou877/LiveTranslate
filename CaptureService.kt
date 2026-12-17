@@ -474,4 +474,13 @@ class CaptureService : Service() {
         hideChip()
         removeLayer()
         button?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        subB
+        subBtn?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        panel?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        display?.release()
+        reader?.close()
+        projection?.stop()
+        recJa.close(); recZh.close(); recKo.close()
+        translators.values.forEach { it.close() }
+        super.onDestroy()
+    }
+}
