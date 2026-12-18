@@ -14,12 +14,12 @@ jobs:
       - name: Arrange project
         run: |
           D=app/src/main/java/com/example/livetranslate
-          mkdir -p $D
+          mkdir -p $D app/src/main/res/xml
           find . -name '*.kt' -not -path './app/*' -exec mv -f {} $D/ \;
           M=$(find . -name AndroidManifest.xml -not -path './app/*' | head -1)
           mv -f "$M" app/src/main/
           MISSING=
-          for c in CaptureService MainActivity TextEngine OverlayRenderer; do
+          for c in CaptureService MainActivity TextEngine OverlayRenderer A11yService; do
             f=$(grep -l "^class $c" $D/*.kt | head -1)
             if [ -z "$f" ]; then
               echo "!! class $c が見つかりません（ファイル未アップロード、または途中で切れています）"
@@ -31,12 +31,21 @@ jobs:
           for f in $D/*.kt; do
             b=$(basename "$f" .kt)
             case $b in
-              CaptureService|MainActivity|TextEngine|OverlayRenderer) ;;
+              CaptureService|MainActivity|TextEngine|OverlayRenderer|A11yService) ;;
               *) echo "不要なファイルを削除: $f"; rm -f "$f" ;;
             esac
           done
           wc -l $D/*.kt
           [ -z "$MISSING" ] || exit 1
+          cat > app/src/main/res/xml/a11y_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowContentChanged|typeViewScrolled|typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="30" />
+          EOF
           cat > settings.gradle.kts <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
