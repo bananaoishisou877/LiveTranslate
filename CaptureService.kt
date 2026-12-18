@@ -63,6 +63,7 @@ class CaptureService : Service() {
     private var hasResult = false
     private var prevThumb: IntArray? = null
     private var skip = 0
+    private var a11yAskedAt = 0L
     private var frameBmp: Bitmap? = null
     private var cleanBmp: Bitmap? = null
 
@@ -120,6 +121,7 @@ class CaptureService : Service() {
             { lastText = it }
         )
         a11y.onEmpty = { hasResult = false; prevThumb = null; skip = 0 }
+        a11y.onInfo = { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(code, data).also {
             it.registerCallback(object : MediaProjection.Callback() {
@@ -231,6 +233,7 @@ class CaptureService : Service() {
         A11yService.listener = null
         if (auto) {
             a11y.reset()
+            a11yAskedAt = SystemClock.uptimeMillis()
             A11yService.listener = { a11y.onBlocks(it) }
             A11yService.instance?.requestCollect()
             inFlight = false
@@ -290,7 +293,13 @@ class CaptureService : Service() {
 
     private fun tick() {
         // 高速モード（アクセシビリティ）で文字が取れている間は、OCRはしない
-        if (useA11y() && (!a11y.checked || !a11y.empty)) return
+        if (useA11y() && (!a11y.checked || !a11y.empty)) {
+            if (!a11y.checked) {
+                A11yService.instance?.requestCollect()
+                if (SystemClock.uptimeMillis() - a11yAskedAt > 1500) a11y.checked = true   // 取れないときはOCRへ
+            }
+            if (!a11y.checked || !a11y.empty) return
+        }
         if (!grab()) return
         val th = thumb(frameBmp!!)
         val prev = prevThumb
