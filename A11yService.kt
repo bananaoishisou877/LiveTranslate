@@ -1,6 +1,7 @@
 package com.example.livetranslate
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
@@ -9,6 +10,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 
 /** 画面の文字をOCRなしで直接取得する（アクセシビリティ）。速くて、文字の位置も正確 */
 class A11yService : AccessibilityService() {
@@ -22,7 +24,18 @@ class A11yService : AccessibilityService() {
     private var pending = false
     private var last = 0L
 
-    override fun onServiceConnected() { instance = this }
+    override fun onServiceConnected() {
+        instance = this
+        try {
+            val info = serviceInfo
+            if (info != null) {
+                info.flags = info.flags or
+                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
+                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                serviceInfo = info
+            }
+        } catch (_: Exception) {}
+    }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
@@ -56,24 +69,34 @@ class A11yService : AccessibilityService() {
 
     private fun collect() {
         val l = listener ?: return
-        val root = rootInActiveWindow ?: return
-        if (root.packageName == packageName) { l(emptyList()); return }
-        val out = ArrayList<Blk>()
-        val stack = ArrayDeque<AccessibilityNodeInfo>()
-        stack.add(root)
-        var n = 0
-        while (stack.isNotEmpty() && n < 1500) {
-            val node = stack.removeLast()
-            n++
-            if (!node.isVisibleToUser) continue
-            val t = node.text?.toString()
-            if (!t.isNullOrBlank() && !node.isPassword && t.length < 600) {
-                val r = Rect()
-                node.getBoundsInScreen(r)
-                if (r.width() > 8 && r.height() > 8) out.add(Blk(r, t.trim()))
+        // 手前のアプリの画面を探す（「操作中のウィンドウ」に頼らず、アプリの画面を全部見る）
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        try {
+            for (w in windows) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) w.root?.let { roots.add(it) }
             }
-            for (i in node.childCount - 1 downTo 0) {
-                node.getChild(i)?.let { stack.add(it) }
+        } catch (_: Exception) {}
+        if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
+        if (roots.isEmpty()) return
+        roots.removeAll { it.packageName == packageName }
+        if (roots.isEmpty()) { l(emptyList()); return }
+        val out = ArrayList<Blk>()
+        var n = 0
+        for (root in roots) {
+            val stack = ArrayDeque<AccessibilityNodeInfo>()
+            stack.add(root)
+            while (stack.isNotEmpty() && n < 2000) {
+                val node = stack.removeLast()
+                n++
+                val t = node.text?.toString()
+                if (!t.isNullOrBlank() && !node.isPassword && !node.isEditable && t.length < 600) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (r.width() > 8 && r.height() > 8) out.add(Blk(r, t.trim()))
+                }
+                for (i in node.childCount - 1 downTo 0) {
+                    node.getChild(i)?.let { stack.add(it) }
+                }
             }
         }
         l(out)
@@ -92,6 +115,9 @@ class A11yFlow(
     var checked = false
     var empty = true
     var onEmpty: (() -> Unit)? = null
+    var onInfo: ((String) -> Unit)? = null
+    private var told = false
+    private var toldEmpty = false
     private var emptyCount = 0
     private var busy = false
     private var pending: List<Blk>? = null
@@ -106,6 +132,8 @@ class A11yFlow(
         busy = false
         pending = null
         lastSig = 0
+        told = false
+        toldEmpty = false
     }
 
     fun onBlocks(raw: List<Blk>) {
@@ -116,6 +144,13 @@ class A11yFlow(
                 Rect.intersects(b.rect, scr) && !Rect.intersects(b.rect, ex)
         }
         checked = true
+        if (!told) {
+            told = true
+            onInfo?.invoke(
+                if (blocks.isEmpty()) "高速モード: この画面は文字を取得できないため、OCRで翻訳します"
+                else "高速モード: " + blocks.size + "件の文字を取得しました"
+            )
+        }
         if (blocks.isEmpty()) {
             if (!empty) {
                 if (++emptyCount < 2) return   // 一瞬の空振りでは切り替えない
@@ -147,6 +182,10 @@ class A11yFlow(
                 val f = frame()
                 if (bl.isEmpty() || f == null) {
                     overlay.remove()
+                    if (!toldEmpty) {
+                        toldEmpty = true
+                        onInfo?.invoke("翻訳する文字がありません（すでに翻訳先の言語、または言語データ未取得。ネット接続を確認してください）")
+                    }
                 } else {
                     onText(tx.joinToString("\n"))
                     val s = screen()
