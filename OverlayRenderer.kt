@@ -30,7 +30,7 @@ class OverlayRenderer(private val ctx: Context, private val wm: WindowManager) {
     }
 
     /** 新しい表示を先に出してから古い表示を消す（ちらつき防止） */
-    fun show(bmp: Bitmap, sw: Int, sh: Int, blocks: List<Blk>, texts: List<String>) {
+    fun show(bmp: Bitmap, sw: Int, sh: Int, blocks: List<Blk>, texts: List<String>, outside: Boolean = false) {
         val old = layer
         val fl = FrameLayout(ctx)
         blocks.forEachIndexed { i, b ->
@@ -40,7 +40,7 @@ class OverlayRenderer(private val ctx: Context, private val wm: WindowManager) {
             val top = (r.top - pad).coerceIn(0, sh - 1)
             val w = (r.width() + 2 * pad).coerceAtMost(sw - left).coerceAtLeast(1)
             val h = (r.height() + 2 * pad).coerceAtMost(sh - top).coerceAtLeast(1)
-            val bg = sampleColor(bmp, r, sw)
+            val bg = sampleColor(bmp, r, sw, outside)
             val lum = 0.299 * Color.red(bg) + 0.587 * Color.green(bg) + 0.114 * Color.blue(bg)
             val tv = TextView(ctx).apply {
                 text = texts[i]
@@ -73,14 +73,25 @@ class OverlayRenderer(private val ctx: Context, private val wm: WindowManager) {
         old?.let { try { wm.removeView(it) } catch (_: Exception) {} }
     }
 
-    private fun sampleColor(bmp: Bitmap, r: Rect, sw: Int): Int {
-        val xs = intArrayOf(r.left + 2, r.right - 2)
-        val ys = intArrayOf(r.top + 2, r.bottom - 2)
-        var rr = 0; var gg = 0; var bb = 0; var n = 0
-        for (x in xs) for (y in ys) {
-            val c = bmp.getPixel(x.coerceIn(0, sw - 1), y.coerceIn(0, bmp.height - 1))
-            rr += Color.red(c); gg += Color.green(c); bb += Color.blue(c); n++
+    /** 背景色を画面から取る。outside=true は、文字の枠のすぐ外側の色（重ね表示を避けるため） */
+    private fun sampleColor(bmp: Bitmap, r: Rect, sw: Int, outside: Boolean): Int {
+        val pts = if (outside) {
+            listOf(
+                (r.left - 10) to r.centerY(), (r.right + 10) to r.centerY(),
+                r.centerX() to (r.top - 10), r.centerX() to (r.bottom + 10)
+            )
+        } else {
+            listOf(
+                (r.left + 2) to (r.top + 2), (r.right - 2) to (r.top + 2),
+                (r.left + 2) to (r.bottom - 2), (r.right - 2) to (r.bottom - 2)
+            )
         }
+        var rr = 0; var gg = 0; var bb = 0
+        for ((x, y) in pts) {
+            val c = bmp.getPixel(x.coerceIn(0, sw - 1), y.coerceIn(0, bmp.height - 1))
+            rr += Color.red(c); gg += Color.green(c); bb += Color.blue(c)
+        }
+        val n = pts.size
         return Color.rgb(rr / n, gg / n, bb / n)
     }
 }
