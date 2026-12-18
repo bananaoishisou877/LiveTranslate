@@ -42,6 +42,7 @@ class CaptureService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var btnLp: WindowManager.LayoutParams
     private lateinit var overlay: OverlayRenderer
+    private lateinit var a11y: A11yFlow
     private val prefs by lazy { getSharedPreferences("p", MODE_PRIVATE) }
     private val engine by lazy { TextEngine(prefs) }
     private var projection: MediaProjection? = null
@@ -111,6 +112,14 @@ class CaptureService : Service() {
 
         wm = getSystemService(WindowManager::class.java)
         overlay = OverlayRenderer(this, wm)
+        a11y = A11yFlow(
+            engine, overlay,
+            { if (grab()) frameBmp else null },
+            { Rect(0, 0, sw, sh) },
+            { buttonRect() },
+            { lastText = it }
+        )
+        a11y.onEmpty = { hasResult = false; prevThumb = null; skip = 0 }
         val mpm = getSystemService(MediaProjectionManager::class.java)
         projection = mpm.getMediaProjection(code, data).also {
             it.registerCallback(object : MediaProjection.Callback() {
@@ -219,7 +228,11 @@ class CaptureService : Service() {
         gen++
         handler.removeCallbacks(loopRunnable)
         overlay.remove()
+        A11yService.listener = null
         if (auto) {
+            a11y.reset()
+            A11yService.listener = { a11y.onBlocks(it) }
+            A11yService.instance?.requestCollect()
             inFlight = false
             cycleBusy = false
             hasResult = false
@@ -272,7 +285,12 @@ class CaptureService : Service() {
     }
 
     /** 画面が変わったら（スクロール中も）撮り直して翻訳し続ける */
+    private fun useA11y(): Boolean =
+        (prefs.getString("src", "auto") ?: "auto") != "ocr" && A11yService.instance != null
+
     private fun tick() {
+        // 高速モード（アクセシビリティ）で文字が取れている間は、OCRはしない
+        if (useA11y() && (!a11y.checked || !a11y.empty)) return
         if (!grab()) return
         val th = thumb(frameBmp!!)
         val prev = prevThumb
@@ -324,6 +342,7 @@ class CaptureService : Service() {
 
     private fun finish(g: Int, bl: List<Blk>?, tx: List<String>?, msg: String?) {
         if (g != gen) return   // OFF/ONし直された古い結果は捨てる
+        if (useA11y() && a11y.checked && !a11y.empty) { inFlight = false; return }
         val bmp = cleanBmp
         if (bl != null && tx != null && bmp != null) {
             lastText = tx.joinToString("\n")
@@ -348,6 +367,7 @@ class CaptureService : Service() {
     override fun onDestroy() {
         auto = false
         gen++
+        A11yService.listener = null
         prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
         handler.removeCallbacksAndMessages(null)
         if (::overlay.isInitialized) overlay.remove()
