@@ -18,6 +18,8 @@ class A11yService : AccessibilityService() {
     companion object {
         @Volatile var instance: A11yService? = null
         @Volatile var listener: ((List<Blk>) -> Unit)? = null
+        /** 画面に大きな画像があるか（画像の中の文字は、アクセシビリティでは読めないのでOCRを使う） */
+        @Volatile var bigImage = false
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -79,7 +81,10 @@ class A11yService : AccessibilityService() {
         if (roots.isEmpty()) rootInActiveWindow?.let { roots.add(it) }
         if (roots.isEmpty()) return
         roots.removeAll { it.packageName == packageName }
-        if (roots.isEmpty()) { l(emptyList()); return }
+        if (roots.isEmpty()) { bigImage = false; l(emptyList()); return }
+        val dm = resources.displayMetrics
+        val screenArea = dm.widthPixels.toLong() * dm.heightPixels
+        var big = false
         val out = ArrayList<Blk>()
         var n = 0
         for (root in roots) {
@@ -88,6 +93,14 @@ class A11yService : AccessibilityService() {
             while (stack.isNotEmpty() && n < 2000) {
                 val node = stack.removeLast()
                 n++
+                val cn = node.className?.toString()
+                if (!big && cn != null && cn.contains("Image")) {
+                    val ir = Rect()
+                    node.getBoundsInScreen(ir)
+                    if (ir.intersect(0, 0, dm.widthPixels, dm.heightPixels) &&
+                        ir.width().toLong() * ir.height() >= screenArea * 0.18
+                    ) big = true
+                }
                 val t = node.text?.toString()
                 if (!t.isNullOrBlank() && !node.isPassword && !node.isEditable && t.length < 600) {
                     val r = Rect()
@@ -99,6 +112,7 @@ class A11yService : AccessibilityService() {
                 }
             }
         }
+        bigImage = big
         l(out)
     }
 }
@@ -139,7 +153,7 @@ class A11yFlow(
     fun onBlocks(raw: List<Blk>) {
         val scr = screen()
         val ex = exclude()
-        val blocks = raw.filter { b ->
+        val blocks = if (A11yService.bigImage) emptyList() else raw.filter { b ->
             b.text.count { it.isLetter() } >= 2 &&
                 Rect.intersects(b.rect, scr) && !Rect.intersects(b.rect, ex)
         }
@@ -147,7 +161,8 @@ class A11yFlow(
         if (!told) {
             told = true
             onInfo?.invoke(
-                if (blocks.isEmpty()) "高速モード: この画面は文字を取得できないため、OCRで翻訳します"
+                if (A11yService.bigImage) "高速モード: 画面に大きな画像があるため、OCRで翻訳します（画像の中の文字も読み取ります）"
+                else if (blocks.isEmpty()) "高速モード: この画面は文字を取得できないため、OCRで翻訳します"
                 else "高速モード: " + blocks.size + "件の文字を取得しました"
             )
         }
